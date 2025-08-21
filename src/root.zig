@@ -10,11 +10,28 @@ const Multihash = multiformats.multihash.Multihash;
 const MultiBaseCodec = multiformats.multibase.MultiBaseCodec;
 const CID = multiformats.cid.CID;
 
+/// Supported key types in libp2p
+pub const KeyType = enum(u32) {
+    RSA = 0,
+    Ed25519 = 1,
+    Secp256k1 = 2,
+    ECDSA = 3,
+};
+
+/// Public key structure that includes the key type and data
+pub const PublicKey = struct {
+    key_type: KeyType,
+    data: []const u8,
+};
+
 pub const PeerIdError = error{
     InvalidPeerId,
     InvalidPeerIdString,
     UnsupportedHashType,
     InvalidMultibase,
+    UnsupportedKeyType,
+    InvalidPublicKey,
+    ProtobufEncodingError,
 };
 
 /// Represents a peer ID (a multihash of a public key)
@@ -60,6 +77,88 @@ pub fn createPeerId(allocator: std.mem.Allocator, pubkey_bytes: []const u8) !Pee
         .data = peer_id_data,
         .allocator = allocator,
     };
+}
+
+/// Create a peer ID from a structured public key (proper implementation)
+pub fn createPeerIdFromKey(allocator: std.mem.Allocator, public_key: PublicKey) !PeerId {
+    // TODO: Implement proper protobuf encoding of the public key
+    // For now, this is a simplified implementation that demonstrates the concept
+    
+    const protobuf_encoded = try encodePublicKeyProtobuf(allocator, public_key);
+    defer allocator.free(protobuf_encoded);
+    
+    // Determine hash algorithm based on key type and size
+    const hash_algorithm = getHashAlgorithmForKey(public_key);
+    
+    const multihash_result = switch (hash_algorithm) {
+        .SHA2_256 => blk: {
+            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            hasher.update(protobuf_encoded);
+            var hash_output: [32]u8 = undefined;
+            hasher.final(&hash_output);
+            break :blk try Multihash(64).wrap(Multicodec.SHA2_256, &hash_output);
+        },
+        .SHA2_512 => blk: {
+            var hasher = std.crypto.hash.sha2.Sha512.init(.{});
+            hasher.update(protobuf_encoded);
+            var hash_output: [64]u8 = undefined;
+            hasher.final(&hash_output);
+            break :blk try Multihash(64).wrap(Multicodec.SHA2_512, &hash_output);
+        },
+        .IDENTITY => blk: {
+            // For small keys (like Ed25519), use identity hash
+            break :blk try Multihash(64).wrap(Multicodec.IDENTITY, protobuf_encoded);
+        },
+        else => return PeerIdError.UnsupportedHashType,
+    };
+
+    var buffer = std.ArrayList(u8).init(allocator);
+    defer buffer.deinit();
+
+    const writer = buffer.writer();
+    _ = try multihash_result.write(writer);
+
+    const peer_id_data = try buffer.toOwnedSlice();
+    return PeerId{
+        .data = peer_id_data,
+        .allocator = allocator,
+    };
+}
+
+/// Determine the appropriate hash algorithm for a given key type
+fn getHashAlgorithmForKey(public_key: PublicKey) Multicodec {
+    return switch (public_key.key_type) {
+        .RSA => if (public_key.data.len <= 42) Multicodec.IDENTITY else Multicodec.SHA2_256,
+        .Ed25519 => Multicodec.IDENTITY, // Ed25519 keys are small enough for identity hash
+        .Secp256k1 => Multicodec.SHA2_256,
+        .ECDSA => Multicodec.SHA2_256,
+    };
+}
+
+/// Simplified protobuf encoding for public keys
+/// TODO: Replace with proper protobuf implementation
+fn encodePublicKeyProtobuf(allocator: std.mem.Allocator, public_key: PublicKey) ![]u8 {
+    // This is a very simplified protobuf encoding
+    // In a real implementation, this should use a proper protobuf library
+    
+    const key_type_bytes = std.mem.asBytes(&@intFromEnum(public_key.key_type));
+    const total_len = key_type_bytes.len + public_key.data.len + 2; // +2 for length prefixes
+    
+    var result = try allocator.alloc(u8, total_len);
+    var pos: usize = 0;
+    
+    // Encode key type (simplified)
+    result[pos] = @intCast(key_type_bytes.len);
+    pos += 1;
+    @memcpy(result[pos..pos + key_type_bytes.len], key_type_bytes);
+    pos += key_type_bytes.len;
+    
+    // Encode key data (simplified)
+    result[pos] = @intCast(public_key.data.len);
+    pos += 1;
+    @memcpy(result[pos..pos + public_key.data.len], public_key.data);
+    
+    return result;
 }
 
 /// Validate a peer ID 
@@ -251,4 +350,29 @@ test "throws on invalid CID value" {
     const result = fromString(allocator, invalid_cid);
     
     try testing.expectError(PeerIdError.UnsupportedHashType, result);
+}
+
+test "peer ID library integration test" {
+    const allocator = testing.allocator;
+
+    std.debug.print("Peer ID Library Test\n", .{});
+
+    // Test creating a peer ID
+    const test_pubkey = "test_public_key_data";
+    var peer_id = try createPeerId(allocator, test_pubkey);
+    defer peer_id.deinit();
+
+    const peer_id_string = try toString(allocator, peer_id);
+    defer allocator.free(peer_id_string);
+
+    std.debug.print("Created peer ID: {s}\n", .{peer_id_string});
+    
+    // Verify that the created peer ID is valid
+    try validatePeerId(peer_id.data);
+    
+    // Test round-trip conversion
+    var peer_id_from_string = try fromString(allocator, peer_id_string);
+    defer peer_id_from_string.deinit();
+    
+    try testing.expect(std.mem.eql(u8, peer_id.data, peer_id_from_string.data));
 }
